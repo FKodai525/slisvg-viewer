@@ -39,9 +39,9 @@
       margin: 10px 0;
     }
 
-    .viewer-container img {
+    /* SVGを埋め込む容器(中身のスタイルはShadow DOM内で指定する) */
+    #viewer {
       width: 100%;
-      height: auto;
     }
 
     .controls {
@@ -97,7 +97,8 @@
     <p>Time (s Number)</p>
     <input type="range" id="timeSlider" min="0" max="0" value="0">
 
-    <img id="viewer" />
+    <!-- 以前は <img id="viewer" /> だったが、SVGを直接埋め込むため <div> に変更 -->
+    <div id="viewer"></div>
     <div id="noDataMessage">この組み合わせのデータはありません (No data for this combination)</div>
 
     <div class="controls">
@@ -119,12 +120,25 @@
   const variableRow = document.getElementById("variable-row");
   const variableSelect = document.getElementById("variableSelect");
 
+  // ----------- SVGの埋め込み先(Shadow DOM) -----------
+  // Shadow DOMにすることで、SVG内のid・CSSがページ側と衝突するのを防ぐ
+  const viewerRoot = viewer.attachShadow({ mode: "open" });
+  const viewerStyle = document.createElement("style");
+  viewerStyle.textContent = `
+    :host { display: block; }
+    svg { display: block; width: 100%; height: auto; }
+  `;
+  viewerRoot.appendChild(viewerStyle);
+
   // structuredImages[variable][slice][s] = url
   let structuredImages = {};
   let variableKeys = [];
   let sliceKeys = [];
   let sKeys = [];
   let playInterval = null;
+
+  // updateImage は非同期になったので、古い読み込みが新しい表示を上書きしないための番号
+  let renderToken = 0;
 
   // ----------- Drag & Dropの処理 -----------
   dropZone.addEventListener("dragover", e => {
@@ -140,6 +154,7 @@
     e.preventDefault();
     dropZone.style.background = "";
     structuredImages = {};
+    svgCache.clear();
     readItems(e.dataTransfer.items);
   });
 
@@ -292,10 +307,85 @@
     timeSlider.max = Math.max(sKeys.length - 1, 0);
   }
 
+  // ----------- SVG読み込み・無害化 -----------
+  // SVGの中のスクリプトや外部への経路を取り除く。
+  // SVG内のスクリプトは実行させない
+  function sanitizeSVG(root) {
+    // 実行可能・外部埋め込みになりうる要素を削除
+    root.querySelectorAll("script, foreignObject, iframe, object, embed").forEach(el => el.remove());
+
+    // SMILで href を書き換えて javascript: を仕込む手口を防ぐ
+    root.querySelectorAll("set, animate").forEach(el => {
+      const target = (el.getAttribute("attributeName") || "").toLowerCase();
+      if (target === "href" || target === "xlink:href") el.remove();
+    });
+
+    const all = [root, ...root.querySelectorAll("*")];
+    for (const el of all) {
+      for (const attr of Array.from(el.attributes)) {
+        const name = attr.name.toLowerCase();
+
+        // onclick, onload などのイベント属性
+        if (name.startsWith("on")) {
+          el.removeAttribute(attr.name);
+          continue;
+        }
+
+        // javascript: リンク、および <use> の外部参照
+        if (name === "href" || name === "xlink:href") {
+          const value = attr.value.trim();
+          const isJs = /^javascript:/i.test(value);
+          const isExternalUse = el.localName === "use" && !value.startsWith("#");
+          if (isJs || isExternalUse) el.removeAttribute(attr.name);
+        }
+      }
+    }
+  }
+
+  async function loadSvg(url) {
+    const text = await (await fetch(url)).text();
+    const doc = new DOMParser().parseFromString(text, "image/svg+xml");
+    if (doc.querySelector("parsererror")) {
+      throw new Error("SVGの解析に失敗しました: " + url);
+    }
+    const svg = doc.documentElement;
+    sanitizeSVG(svg);   // script・foreignObject・on*属性・javascript: リンクを除去
+    return document.importNode(svg, true);
+  }
+
+  // ----------- SVGのキャッシュ -----------
+  // 一度読み込んで解析・無害化したSVGを覚えておき、2回目以降の切り替えで再利用する。
+  // 表示には複製を使うので、表示中のSVGが変わっても、覚えている元のSVGは変わらない。
+  // 全フレームを覚えるとメモリを使いすぎるため、最近使ったものから上限まで残す。
+  const SVG_CACHE_LIMIT = 100;
+  const svgCache = new Map();   // url → 解析・無害化済みのSVG(Mapは挿入順なので、先頭が最も古い)
+
+  async function getSvg(url) {
+    let template = svgCache.get(url);
+    if (template) {
+      // 使ったものを末尾へ移す(最近使った順を保つ)
+      svgCache.delete(url);
+      svgCache.set(url, template);
+    } else {
+      template = await loadSvg(url);
+      svgCache.set(url, template);
+      if (svgCache.size > SVG_CACHE_LIMIT) {
+        svgCache.delete(svgCache.keys().next().value);
+      }
+    }
+    return template.cloneNode(true);
+  }
+
+  function clearViewer() {
+    viewerRoot.replaceChildren(viewerStyle);
+  }
+
   // ----------- Image Update -----------
-  function updateImage() {
+  async function updateImage() {
+    const token = ++renderToken;
+
     if (sliceKeys.length === 0 || sKeys.length === 0) {
-      viewer.src = "";
+      clearViewer();
       noDataMessage.style.display = "none";
       return;
     }
@@ -309,7 +399,18 @@
       structuredImages[variable][slice][s];
 
     if (url) {
-      viewer.src = url;
+      let svg;
+      try {
+        svg = await getSvg(url);
+      } catch (err) {
+        console.error(err);
+        return;
+      }
+
+      // 読み込み中に別のフレームが要求されていたら、この結果は捨てる
+      if (token !== renderToken) return;
+
+      viewerRoot.replaceChildren(viewerStyle, svg);
       viewer.style.display = "block";
       noDataMessage.style.display = "none";
     } else {
